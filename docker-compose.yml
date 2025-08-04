@@ -1,0 +1,112 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  db:
+    image: postgres:15-alpine
+    container_name: tap2tip-db
+    environment:
+      POSTGRES_DB: tap2tip
+      POSTGRES_USER: tap2tip_user
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-your_secure_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    ports:
+      - "5432:5432"
+    networks:
+      - tap2tip-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tap2tip_user -d tap2tip"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis for caching (optional)
+  redis:
+    image: redis:7-alpine
+    container_name: tap2tip-redis
+    ports:
+      - "6379:6379"
+    networks:
+      - tap2tip-network
+    restart: unless-stopped
+    command: redis-server --appendonly yes
+    volumes:
+      - redis_data:/data
+
+  # Tap2Tip Application
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tap2tip-app
+    environment:
+      DATABASE_URL: postgresql://tap2tip_user:${DB_PASSWORD:-your_secure_password}@db:5432/tap2tip
+      TELEGRAM_TOKEN: ${TELEGRAM_TOKEN}
+      HATHOR_NETWORK: ${HATHOR_NETWORK:-testnet}
+      HATHOR_WIF: ${HATHOR_WIF}
+      HATHOR_NODE_URL: ${HATHOR_NODE_URL:-https://node1.testnet.hathor.network/v1a/}
+      BATCH_INTERVAL_SECONDS: ${BATCH_INTERVAL_SECONDS:-60}
+      LEADERBOARD_CACHE_TTL: ${LEADERBOARD_CACHE_TTL:-30}
+      MIN_TIP_AMOUNT: ${MIN_TIP_AMOUNT:-1}
+      MAX_TIP_AMOUNT: ${MAX_TIP_AMOUNT:-1000}
+      DEBUG: ${DEBUG:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - tap2tip-network
+    restart: unless-stopped
+    volumes:
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import src.main; print('healthy')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # Migration service (run once)
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: tap2tip-migrate
+    environment:
+      DATABASE_URL: postgresql://tap2tip_user:${DB_PASSWORD:-your_secure_password}@db:5432/tap2tip
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - tap2tip-network
+    restart: "no"
+
+  # Nginx reverse proxy (optional)
+  nginx:
+    image: nginx:alpine
+    container_name: tap2tip-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+    depends_on:
+      - app
+    networks:
+      - tap2tip-network
+    restart: unless-stopped
+
+networks:
+  tap2tip-network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
+  redis_data:
+    driver: local
